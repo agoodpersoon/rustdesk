@@ -235,15 +235,15 @@ pub fn prepare_virtual_display(
     {
         return Ok(None);
     }
-    win_virtual_display::record_native_resolution();
+    let has_profile = win_virtual_display::record_native_resolution(conn_id);
     let (tx, rx) = oneshot::channel();
     std::thread::Builder::new()
         .name("privacy-prepare".to_owned())
         .spawn(move || {
-            let result =
-                crate::virtual_display_manager::amyuni_idd::prepare_privacy_monitor(|| {
-                    tx.is_closed()
-                });
+            let result = crate::virtual_display_manager::amyuni_idd::prepare_privacy_monitor(
+                has_profile,
+                || tx.is_closed(),
+            );
             if let Err(Err(error)) = tx.send(result) {
                 hbb_common::throttled_log!(
                     LOG_INTERVAL,
