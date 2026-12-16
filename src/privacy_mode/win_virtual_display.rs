@@ -1,5 +1,8 @@
 use super::{PrivacyMode, PrivacyModeState, INVALID_PRIVACY_MODE_CONN_ID, NO_PHYSICAL_DISPLAYS};
-use crate::{platform::windows::reg_display_settings, virtual_display_manager};
+use crate::{
+    platform::windows::reg_display_settings,
+    virtual_display_manager::{self, amyuni_idd::PrivacyDisplay},
+};
 use hbb_common::{
     allow_err, bail, config::Config, log, tokio::sync::mpsc::UnboundedSender, ResultType,
 };
@@ -28,6 +31,8 @@ use winapi::{
         },
     },
 };
+
+mod scale;
 
 pub(super) const PRIVACY_MODE_IMPL: &str = super::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY;
 
@@ -145,11 +150,38 @@ fn decode_display_name(name: &[WCHAR]) -> Result<String, std::string::FromUtf16E
 
 // Plugging the virtual display in makes Windows restore the mode it saved for that set of
 // displays, which can differ from the current one, so preparation reads it before plugging in.
-static NATIVE_RESOLUTION: std::sync::Mutex<Option<Option<(usize, usize)>>> =
-    std::sync::Mutex::new(None);
+struct DesktopBeforePlugIn {
+    conn_id: i32,
+    resolution: Option<(usize, usize)>,
+    profile: Option<PrivacyDisplay>,
+    displays: Vec<Display>,
+}
 
-pub fn record_native_resolution() {
-    *NATIVE_RESOLUTION.lock().unwrap() = Some(native_resolution());
+impl DesktopBeforePlugIn {
+    fn restore_modes(self, current: &[Display]) -> Option<Vec<Display>> {
+        // A monitor may have been disconnected while the virtual one was starting.
+        (self.displays.len() == current.len()
+            && self
+                .displays
+                .iter()
+                .all(|d| current.iter().any(|cur| cur.name == d.name)))
+        .then_some(self.displays)
+    }
+}
+
+static BEFORE_PLUG_IN: std::sync::Mutex<Option<DesktopBeforePlugIn>> = std::sync::Mutex::new(None);
+
+pub(super) fn record_native_resolution(conn_id: i32) -> bool {
+    let profile = PrivacyDisplay::configured();
+    *BEFORE_PLUG_IN.lock().unwrap() = Some(DesktopBeforePlugIn {
+        conn_id,
+        resolution: native_resolution(),
+        profile,
+        displays: profile
+            .map(|_| PrivacyModeImpl::read_displays().0)
+            .unwrap_or_default(),
+    });
+    profile.is_some()
 }
 
 // Windows has no official API to set the virtual display's scale, so only a primary display at
@@ -254,6 +286,7 @@ pub struct PrivacyModeImpl {
     displays: Vec<Display>,
     virtual_displays: Vec<Display>,
     virtual_displays_added: Vec<u32>,
+    saved_scale: Option<scale::SavedScale>,
 }
 
 struct TurnOnGuard<'a> {
@@ -293,13 +326,18 @@ impl PrivacyModeImpl {
             displays: Vec::new(),
             virtual_displays: Vec::new(),
             virtual_displays_added: Vec::new(),
+            saved_scale: None,
         }
     }
 
-    // mainly from https://github.com/rustdesk-org/rustdesk/blob/44c3a52ca8502cf53b58b59db130611778d34dbe/libs/scrap/src/dxgi/mod.rs#L365
     fn set_displays(&mut self) {
-        self.displays.clear();
-        self.virtual_displays.clear();
+        (self.displays, self.virtual_displays) = Self::read_displays();
+    }
+
+    // mainly from https://github.com/rustdesk-org/rustdesk/blob/44c3a52ca8502cf53b58b59db130611778d34dbe/libs/scrap/src/dxgi/mod.rs#L365
+    fn read_displays() -> (Vec<Display>, Vec<Display>) {
+        let mut displays = Vec::new();
+        let mut virtual_displays = Vec::new();
 
         let mut i: DWORD = 0;
         loop {
@@ -315,8 +353,7 @@ impl PrivacyModeImpl {
             {
                 continue;
             }
-            #[allow(invalid_value)]
-            let mut dm: DEVMODEW = unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+            let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
             dm.dmSize = std::mem::size_of::<DEVMODEW>() as _;
             dm.dmDriverExtra = 0;
             unsafe {
@@ -351,12 +388,13 @@ impl PrivacyModeImpl {
             let ds = virtual_display_manager::get_cur_device_string();
             if let Ok(s) = String::from_utf16(&dd.DeviceString) {
                 if s.len() >= ds.len() && &s[..ds.len()] == ds {
-                    self.virtual_displays.push(display);
+                    virtual_displays.push(display);
                     continue;
                 }
             }
-            self.displays.push(display);
+            displays.push(display);
         }
+        (displays, virtual_displays)
     }
 
     fn restore_plug_out_monitor(&mut self) {
@@ -611,6 +649,16 @@ impl PrivacyModeImpl {
     }
 
     fn restore(&mut self) {
+        if let Some(saved) = self.saved_scale.take() {
+            if let Err(error) = saved.restore() {
+                hbb_common::throttled_log!(
+                    STATE_CHECK_LOG_INTERVAL,
+                    warn,
+                    "Cannot restore virtual display scale: {}",
+                    error
+                );
+            }
+        }
         Self::restore_displays(&self.displays);
         Self::restore_displays(&self.virtual_displays);
         allow_err!(Self::commit_change_display(0));
@@ -687,10 +735,14 @@ impl PrivacyMode for PrivacyModeImpl {
             bail!(NO_PHYSICAL_DISPLAYS);
         }
 
-        let native_resolution = NATIVE_RESOLUTION
+        let before = BEFORE_PLUG_IN
             .lock()
             .unwrap()
             .take()
+            .filter(|old| old.conn_id == conn_id);
+        let native_resolution = before
+            .as_ref()
+            .map(|desktop| desktop.resolution)
             .unwrap_or_else(native_resolution)
             .filter(|_| self.displays.iter().any(|d| d.primary));
         let is_async_mode = self.is_async_privacy_mode();
@@ -708,40 +760,78 @@ impl PrivacyMode for PrivacyModeImpl {
         let reg_connectivity_1 = reg_display_settings::read_reg_connectivity()?;
         let primary_display_name = guard.set_primary_display()?;
         guard.disable_physical_displays()?;
+        let owned_display = virtual_display_manager::is_amyuni_idd()
+            && !guard.virtual_displays_added.is_empty()
+            && guard.virtual_displays.len() == 1;
+        let profile = before
+            .as_ref()
+            .filter(|_| owned_display)
+            .and_then(|old| old.profile);
+        if profile.is_some() {
+            if let Some(original) = before.and_then(|old| old.restore_modes(&guard.displays)) {
+                guard.displays = original;
+            }
+        }
         Self::commit_change_display(CDS_RESET)?;
-        let is_native = native_resolution
-            .and_then(|r| {
+        let profile = profile.filter(|p| p.supported_by(&primary_display_name));
+        if profile.is_some() {
+            check_current_displays()?;
+        }
+        let resolution = || {
+            native_resolution.and_then(|r| {
                 let modes = crate::platform::resolutions(&primary_display_name)
                     .into_iter()
                     .map(|m| (m.width as usize, m.height as usize));
                 closest_mode(modes, r)
             })
-            .map_or(false, |(w, h)| {
+        };
+        let applied = profile
+            .map(|p| p.size)
+            .or_else(resolution)
+            .is_some_and(|(w, h)| {
                 match crate::platform::change_resolution(&primary_display_name, w, h) {
                     Ok(()) => true,
                     Err(e) => {
-                        log::warn!("Failed to set the virtual display to {}x{}: {}", w, h, e);
+                        hbb_common::throttled_log!(
+                            STATE_CHECK_LOG_INTERVAL,
+                            warn,
+                            "Failed to set the virtual display to {}x{}: {}",
+                            w,
+                            h,
+                            e
+                        );
                         false
                     }
                 }
             });
-        if !is_native {
+        if !applied {
             // Explicitly set the resolution(virtual display) to 1920x1080.
             allow_err!(crate::platform::change_resolution(
                 &primary_display_name,
                 1920,
                 1080
             ));
+        } else if let Some(PrivacyDisplay {
+            size,
+            scale: Some(percent),
+        }) = profile
+        {
+            match scale::apply(&primary_display_name, size, percent) {
+                Ok(saved) => guard.saved_scale = saved,
+                Err(error) => hbb_common::throttled_log!(
+                    STATE_CHECK_LOG_INTERVAL,
+                    warn,
+                    "Cannot set virtual display scale: {}",
+                    error
+                ),
+            }
         }
         let reg_connectivity_2 = reg_display_settings::read_reg_connectivity()?;
 
         let registry =
             reg_display_settings::diff_recent_connectivity(reg_connectivity_1, reg_connectivity_2);
         // Amyuni reports index zero for every monitor. Only a sole display can be identified here.
-        let added_display = (virtual_display_manager::is_amyuni_idd()
-            && !guard.virtual_displays_added.is_empty()
-            && guard.virtual_displays.len() == 1)
-            .then_some(primary_display_name.as_str());
+        let added_display = owned_display.then_some(primary_display_name.as_str());
         let reg_recovery = display_recovery_value(registry, added_display)?;
         if !reg_recovery.is_null() {
             Config::set_option(
@@ -864,6 +954,33 @@ pub fn restore_reg_connectivity(plug_out_monitors: bool, force: bool) {
 mod tests {
     use super::*;
     use hbb_common::tokio::sync::mpsc::{error::TryRecvError, unbounded_channel};
+
+    #[test]
+    fn restore_uses_the_4k_mode_from_before_virtual_monitor_arrival() {
+        let display = |width, height| {
+            let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+            dm.dmPelsWidth = width;
+            dm.dmPelsHeight = height;
+            dm.dmDisplayFrequency = 60;
+            Display {
+                dm,
+                name: [1; 32],
+                primary: true,
+            }
+        };
+        let original = DesktopBeforePlugIn {
+            conn_id: 1,
+            resolution: None,
+            profile: None,
+            displays: vec![display(3840, 2160)],
+        };
+        let modes = original.restore_modes(&[display(1920, 1080)]).unwrap();
+        let dm = &modes[0].dm;
+        assert_eq!(
+            (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency),
+            (3840, 2160, 60)
+        );
+    }
 
     #[test]
     fn closest_mode_follows_the_physical_display_from_1920x1080_up() {

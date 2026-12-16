@@ -580,15 +580,16 @@ pub mod amyuni_idd {
     // `std::thread::sleep()` with a timeout is acceptable here.
     // Because user can wait for a while to plug in a monitor.
     fn plug_in_monitor_(
-        add: bool,
+        reset_resolution: bool,
         is_driver_async_installed: bool,
         wait_timeout: Option<Duration>,
     ) -> ResultType<()> {
         let timeout = Duration::from_secs(3);
         let now = Instant::now();
-        let reg_connectivity_old = reg_display_settings::read_reg_connectivity();
+        let reg_connectivity_old =
+            reset_resolution.then(reg_display_settings::read_reg_connectivity);
         loop {
-            match plug_monitor_(add, wait_timeout) {
+            match plug_monitor_(true, wait_timeout) {
                 Ok(_) => {
                     break;
                 }
@@ -608,7 +609,7 @@ pub mod amyuni_idd {
             }
         }
         // Workaround for the issue that we can't set the default the resolution.
-        if let Ok(old_connectivity_old) = reg_connectivity_old {
+        if let Some(Ok(old_connectivity_old)) = reg_connectivity_old {
             std::thread::spawn(move || {
                 try_reset_resolution_on_first_plug_in(old_connectivity_old.len(), 1920, 1080);
             });
@@ -822,7 +823,53 @@ pub mod amyuni_idd {
         Ok(())
     }
 
-    pub fn prepare_privacy_monitor(cancelled: impl Fn() -> bool) -> ResultType<Option<u32>> {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) struct PrivacyDisplay {
+        pub size: (usize, usize),
+        pub scale: Option<u32>,
+    }
+
+    impl PrivacyDisplay {
+        pub(crate) const SCALES: &'static [u32] =
+            &[100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+        pub(crate) fn configured() -> Option<Self> {
+            Self::parse(&hbb_common::config::Config::get_option(
+                base::config::keys::OPTION_PRIVACY_MODE_DISPLAY,
+            ))
+        }
+
+        pub(crate) fn supported_by(&self, name: &str) -> bool {
+            is_my_display(name)
+                && crate::platform::resolutions(name)
+                    .iter()
+                    .any(|m| (m.width as usize, m.height as usize) == self.size)
+        }
+
+        fn parse(value: &str) -> Option<Self> {
+            let (size, scale) = match value.split_once('@') {
+                Some((size, percent)) => {
+                    let percent = percent.parse().ok()?;
+                    if !Self::SCALES.contains(&percent) {
+                        return None;
+                    }
+                    (size, Some(percent))
+                }
+                None => (value, None),
+            };
+            let (w, h) = size.split_once('x')?;
+            let (w, h) = (w.parse::<u16>().ok()?, h.parse::<u16>().ok()?);
+            (w >= 1920 && h >= 1080).then_some(Self {
+                size: (w as usize, h as usize),
+                scale,
+            })
+        }
+    }
+
+    pub fn prepare_privacy_monitor(
+        has_profile: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> ResultType<Option<u32>> {
         static PREPARATION_LOCK: Mutex<()> = Mutex::new(());
         let _preparation = lock_privacy_preparation(&PREPARATION_LOCK, &cancelled)?;
         if cancelled() {
@@ -842,7 +889,8 @@ pub mod amyuni_idd {
         if get_monitor_count() == VIRTUAL_DISPLAY_MAX_COUNT {
             bail!("There are already {VIRTUAL_DISPLAY_MAX_COUNT} monitors plugged in.");
         }
-        plug_in_monitor_(true, is_async, Some(PRIVACY_MONITOR_TIMEOUT))?;
+        // A delayed 1080p reset can overwrite the mode selected after preparation.
+        plug_in_monitor_(!has_profile, is_async, Some(PRIVACY_MONITOR_TIMEOUT))?;
         // Complete observation even if cancelled, so a retry can reuse the result.
         if let Err(error) = finish_privacy_initialization() {
             let cleanup = cleanup_prepared_monitor();
@@ -976,6 +1024,33 @@ pub mod amyuni_idd {
     mod tests {
         use super::*;
         use std::sync::mpsc::{channel, RecvTimeoutError};
+
+        #[test]
+        fn privacy_display_is_opt_in_and_accepts_an_optional_scale() {
+            assert_eq!(
+                PrivacyDisplay::parse("2560x1440"),
+                Some(PrivacyDisplay {
+                    size: (2560, 1440),
+                    scale: None
+                })
+            );
+            assert_eq!(
+                PrivacyDisplay::parse("3200x2000@175"),
+                Some(PrivacyDisplay {
+                    size: (3200, 2000),
+                    scale: Some(175)
+                })
+            );
+            for invalid in [
+                "",
+                "1920x1080@0",
+                "3840x2160@125@200",
+                "0x1080",
+                "999999x1080",
+            ] {
+                assert_eq!(PrivacyDisplay::parse(invalid), None);
+            }
+        }
 
         #[test]
         fn restart_unplugs_only_the_recorded_amyuni_display() {
